@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Text Editor</title>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+
+<style>
+body{
+    margin:0;
+    font-family:Arial, sans-serif;
+    background:#0b0f14;
+    color:#e5e7eb;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+}
+
+/* панель */
+.toolbar{
+    margin-top:15px;
+    display:flex;
+    gap:10px;
+}
+
+button{
+    padding:10px 14px;
+    border:1px solid #2a3441;
+    background:#111827;
+    color:#e5e7eb;
+    border-radius:8px;
+    cursor:pointer;
+    font-size:13px;
+}
+
+button:hover{
+    background:#1f2937;
+}
+
+button:disabled{
+    opacity:0.4;
+    cursor:not-allowed;
+}
+
+#fileInput{ display:none; }
+
+#container{
+    position:relative;
+    margin-top:20px;
+}
+
+canvas{
+    max-width:95vw;
+    border-radius:10px;
+}
+
+/* ✔ РАМКИ = КРАСНЫЕ */
+.word-box{
+    position:absolute;
+    border:1px solid red;
+    cursor:pointer;
+}
+
+.word-box:hover{
+    border-color:#60a5fa;
+}
+</style>
+</head>
+
+<body>
+
+<div class="toolbar">
+    <button onclick="fileInput.click()">Upload</button>
+    <button id="fixBtn" disabled>Fix</button>
+    <button id="eyeBtn" disabled>Eyedrop</button>
+    <button id="downloadBtn" disabled>Download</button>
+</div>
+
+<input type="file" id="fileInput" accept="image/*">
+
+<div id="container">
+    <canvas id="canvas"></canvas>
+</div>
+
+<script>
+const fileInput = document.getElementById("fileInput");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+
+const fixBtn = document.getElementById("fixBtn");
+const eyeBtn = document.getElementById("eyeBtn");
+const downloadBtn = document.getElementById("downloadBtn");
+
+let image = new Image();
+let pickedColor = {r:255,g:255,b:255};
+let eyeMode = false;
+
+
+// загрузка
+fileInput.addEventListener("change", e => {
+    const file = e.target.files[0];
+    if(!file) return;
+
+    const url = URL.createObjectURL(file);
+
+    image.onload = () => {
+        canvas.width = image.width;
+        canvas.height = image.height;
+
+        ctx.drawImage(image,0,0);
+
+        fixBtn.disabled = false;
+        eyeBtn.disabled = false;
+
+        document.querySelectorAll(".word-box").forEach(x=>x.remove());
+    };
+
+    image.src = url;
+});
+
+
+// 🎯 ПИПЕТКА
+eyeBtn.onclick = () => {
+    eyeMode = true;
+    eyeBtn.innerText = "Click image...";
+};
+
+function getPixel(x,y){
+    const d = ctx.getImageData(x,y,1,1).data;
+    return {r:d[0], g:d[1], b:d[2]};
+}
+
+canvas.addEventListener("click", (e) => {
+    if(!eyeMode) return;
+
+    const rect = canvas.getBoundingClientRect();
+
+    const x = Math.floor((e.clientX - rect.left) * (canvas.width / rect.width));
+    const y = Math.floor((e.clientY - rect.top) * (canvas.height / rect.height));
+
+    pickedColor = getPixel(x,y);
+
+    eyeMode = false;
+    eyeBtn.innerText = "Eyedrop";
+
+    alert(`Color: rgb(${pickedColor.r},${pickedColor.g},${pickedColor.b})`);
+});
+
+
+// группировка слов
+function groupWords(words){
+    let groups = [];
+
+    words.forEach(w => {
+        if(!w.text.trim()) return;
+
+        const x = w.bbox.x0;
+        const y = w.bbox.y0;
+        const wdt = w.bbox.x1 - w.bbox.x0;
+        const hgt = w.bbox.y1 - w.bbox.y0;
+
+        let placed = false;
+
+        for(let g of groups){
+            const last = g[g.length-1];
+
+            const sameLine = Math.abs(last.y - y) < 10;
+            const close = (x - (last.x + last.w)) < 25;
+
+            if(sameLine && close){
+                g.push({x,y,w:wdt,h:hgt,text:w.text});
+                placed = true;
+                break;
+            }
+        }
+
+        if(!placed){
+            groups.push([{x,y,w:wdt,h:hgt,text:w.text}]);
+        }
+    });
+
+    return groups;
+}
+
+
+// OCR + рамки
+fixBtn.onclick = async () => {
+
+    fixBtn.disabled = true;
+    fixBtn.innerText = "Processing...";
+
+    const result = await Tesseract.recognize(image, 'rus+eng');
+
+    document.querySelectorAll(".word-box").forEach(x=>x.remove());
+
+    const scaleX = canvas.clientWidth / canvas.width;
+    const scaleY = canvas.clientHeight / canvas.height;
+
+    const groups = groupWords(result.data.words);
+
+    groups.forEach(group => {
+
+        let x = Math.min(...group.map(p=>p.x));
+        let y = Math.min(...group.map(p=>p.y));
+        let x2 = Math.max(...group.map(p=>p.x+p.w));
+        let y2 = Math.max(...group.map(p=>p.y+p.h));
+
+        let w = x2 - x;
+        let h = y2 - y;
+
+        const box = document.createElement("div");
+        box.className = "word-box";
+
+        box.style.left = (x * scaleX) + "px";
+        box.style.top = (y * scaleY) + "px";
+        box.style.width = (w * scaleX) + "px";
+        box.style.height = (h * scaleY) + "px";
+
+        box.onclick = () => {
+
+            const text = prompt("Text:", group.map(g=>g.text).join(" "));
+            if(!text) return;
+
+            // ✔ ФОН С ПАДДИНГОМ (УВЕЛИЧЕН)
+            const pad = 3;
+
+            ctx.fillStyle = `rgb(${pickedColor.r},${pickedColor.g},${pickedColor.b})`;
+
+            ctx.fillRect(
+                x - pad,
+                y - pad,
+                w + pad * 2,
+                h + pad * 2
+            );
+
+            // текст
+            let fontSize = h;
+            ctx.font = `${fontSize}px Arial`;
+
+            while(ctx.measureText(text).width > w && fontSize > 6){
+                fontSize--;
+                ctx.font = `${fontSize}px Arial`;
+            }
+
+            ctx.fillStyle = "#ffffff";
+            ctx.textBaseline = "top";
+
+            ctx.fillText(text, x, y);
+
+            box.remove();
+        };
+
+        document.getElementById("container").appendChild(box);
+    });
+
+    fixBtn.innerText = "Done";
+    downloadBtn.disabled = false;
+};
+
+
+// скачать
+downloadBtn.onclick = () => {
+    const a = document.createElement("a");
+    a.download = "image.png";
+    a.href = canvas.toDataURL("image/png");
+    a.click();
+};
+</script>
+
+</body>
+</html>
